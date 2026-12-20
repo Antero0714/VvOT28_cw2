@@ -1,0 +1,14 @@
+.terraform/
+*.tfstate*
+*.tfvars*
+*.tfplan
+tfplan
+crash*.log
+.env*
+*.pem
+*.key
+*key*.json
+*.retry
+.venv/
+inventory.ini
+.ansible/

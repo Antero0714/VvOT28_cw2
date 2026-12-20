@@ -1,0 +1,226 @@
+---
+- name: Установка Nextcloud
+  hosts: nextcloud
+  become: true
+  gather_facts: false
+  vars:
+    nc_version: "30.0.17"
+    nc_url: "https://download.nextcloud.com/server/releases/nextcloud-{{ nc_version }}.zip"
+    nc_sha256: "da51e17762785a36c1cf3fe2dc96cb356870695e384485e5980395493c15caf9"
+    nc_root: /var/www/nextcloud
+    nc_data: /var/www/nextcloud-data
+    db_pass: "{{ lookup('ansible.builtin.env', 'NC_DB_PASSWORD') }}"
+    admin_pass: "{{ lookup('ansible.builtin.env', 'NC_ADMIN_PASSWORD') }}"
+    trusted: ["{{ inventory_hostname }}", "{{ nc_domain }}"]
+
+  tasks:
+    - name: Проверить входные данные
+      ansible.builtin.assert:
+        that:
+          - nc_domain is defined
+          - db_pass | length >= 16
+          - admin_pass | length >= 16
+          - db_pass != admin_pass
+        fail_msg: Проверьте inventory.ini и обе переменные паролей (минимум 16 символов).
+
+    - name: Дождаться SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+        sleep: 5
+
+    - name: Установить Apache, PostgreSQL и PHP из репозиториев Ubuntu
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+        state: present
+        name:
+          - acl
+          - ca-certificates
+          - unzip
+          - apache2
+          - postgresql-16
+          - python3-psycopg2
+          - libapache2-mod-php8.3
+          - php8.3-cli
+          - php8.3-common
+          - php8.3-curl
+          - php8.3-gd
+          - php8.3-intl
+          - php8.3-mbstring
+          - php8.3-xml
+          - php8.3-zip
+          - php8.3-pgsql
+          - php8.3-bcmath
+
+    - name: Запустить PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Создать роль для Nextcloud
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: nextcloud
+        password: "{{ db_pass }}"
+        no_password_changes: true
+        role_attr_flags: LOGIN
+      no_log: true
+
+    - name: Создать базу и назначить владельца
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: nextcloud
+        owner: nextcloud
+        encoding: UTF8
+        template: template0
+
+    - name: Создать каталог данных отдельно от сайта
+      ansible.builtin.file:
+        path: "{{ nc_data }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: '0750'
+
+    - name: Проверить наличие конфигурации Nextcloud
+      ansible.builtin.stat:
+        path: "{{ nc_root }}/config/config.php"
+      register: nc_config
+
+    - name: Первая установка
+      when: not nc_config.stat.exists
+      block:
+        - name: Скачать официальный ZIP и проверить SHA-256
+          ansible.builtin.get_url:
+            url: "{{ nc_url }}"
+            dest: "/var/tmp/nextcloud-{{ nc_version }}.zip"
+            checksum: "sha256:{{ nc_sha256 }}"
+            mode: '0644'
+            timeout: 120
+          register: download
+          retries: 3
+          delay: 5
+          until: download is succeeded
+
+        - name: Распаковать файлы от имени владельца сайта
+          ansible.builtin.unarchive:
+            src: "{{ download.dest }}"
+            remote_src: true
+            dest: /var/www
+            owner: www-data
+            group: www-data
+
+        - name: Установить Nextcloud через occ
+          become_user: www-data
+          ansible.builtin.command:
+            chdir: "{{ nc_root }}"
+            creates: "{{ nc_root }}/config/config.php"
+            expand_argument_vars: false
+            argv:
+              - php
+              - occ
+              - maintenance:install
+              - --database
+              - pgsql
+              - --database-host
+              - 127.0.0.1
+              - --database-name
+              - nextcloud
+              - --database-user
+              - nextcloud
+              - --database-pass
+              - "{{ db_pass }}"
+              - --admin-user
+              - admin
+              - --admin-pass
+              - "{{ admin_pass }}"
+              - --data-dir
+              - "{{ nc_data }}"
+          no_log: true
+
+    - name: Прочитать текущие trusted_domains
+      become_user: www-data
+      ansible.builtin.command:
+        chdir: "{{ nc_root }}"
+        argv: [php, occ, 'config:system:get', trusted_domains]
+      register: current_domains
+      changed_when: false
+
+    - name: Разрешить вход по IPv4 и по домену
+      become_user: www-data
+      ansible.builtin.command:
+        chdir: "{{ nc_root }}"
+        argv: [php, occ, 'config:system:set', trusted_domains, "{{ idx }}", --value, "{{ item }}"]
+      loop: "{{ trusted }}"
+      loop_control:
+        index_var: idx
+      when: (current_domains.stdout_lines[idx] | default('')) != item
+
+    - name: Включить модули Apache
+      community.general.apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop: [rewrite, headers, env, dir, mime, alias]
+      notify: Перезагрузить Apache
+
+    - name: Настроить PHP для Apache
+      ansible.builtin.copy:
+        dest: /etc/php/8.3/apache2/conf.d/99-nextcloud.ini
+        mode: '0644'
+        content: |
+          memory_limit = 512M
+          upload_max_filesize = 128M
+          post_max_size = 140M
+      notify: Перезагрузить Apache
+
+    - name: Сформировать виртуальный хост
+      ansible.builtin.template:
+        src: nextcloud.conf.j2
+        dest: /etc/apache2/sites-available/nextcloud.conf
+        mode: '0644'
+      notify: Перезагрузить Apache
+
+    - name: Включить Nextcloud
+      ansible.builtin.file:
+        src: /etc/apache2/sites-available/nextcloud.conf
+        dest: /etc/apache2/sites-enabled/nextcloud.conf
+        state: link
+      notify: Перезагрузить Apache
+
+    - name: Отключить стандартный сайт
+      ansible.builtin.file:
+        path: /etc/apache2/sites-enabled/000-default.conf
+        state: absent
+      notify: Перезагрузить Apache
+
+    - name: Запустить Apache
+      ansible.builtin.service:
+        name: apache2
+        state: started
+        enabled: true
+
+    - name: Применить настройки до проверки сайта
+      ansible.builtin.meta: flush_handlers
+
+    - name: Проверить оба заголовка Host на сервере
+      ansible.builtin.uri:
+        url: http://127.0.0.1/status.php
+        headers:
+          Host: "{{ item }}"
+        use_proxy: false
+        return_content: true
+      loop: "{{ trusted }}"
+      register: health
+      retries: 5
+      delay: 3
+      until: >-
+        health.status == 200 and health.json.installed and
+        not health.json.maintenance and health.json.versionstring == nc_version
+
+  handlers:
+    - name: Перезагрузить Apache
+      ansible.builtin.service:
+        name: apache2
+        state: reloaded
